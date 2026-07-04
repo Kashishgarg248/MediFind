@@ -1,27 +1,28 @@
 /**
  * GET /api/notifications - Get notifications for current user
- * PATCH /api/notifications - Mark notification as read
+ * PATCH /api/notifications - Mark notification(s) as read
  */
 
 import { NextResponse } from "next/server"
-import { db } from "@/lib/db"
+import { prisma } from "@/lib/prisma"
 import { getUserFromRequest } from "@/lib/auth"
 
 export async function GET(request: Request) {
-  const user = getUserFromRequest(request)
+  const user = await getUserFromRequest(request)
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
   }
 
-  const notifications = db.notifications
-    .filter((n) => n.userId === user.id)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  const notifications = await prisma.notification.findMany({
+    where: { userId: user.id },
+    orderBy: { createdAt: "desc" },
+  })
 
   return NextResponse.json({ notifications })
 }
 
 export async function PATCH(request: Request) {
-  const user = getUserFromRequest(request)
+  const user = await getUserFromRequest(request)
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
   }
@@ -30,20 +31,23 @@ export async function PATCH(request: Request) {
   const { notificationId } = body
 
   if (notificationId === "all") {
-    db.notifications.filter((n) => n.userId === user.id).forEach((n) => {
-      n.read = true
+    await prisma.notification.updateMany({
+      where: { userId: user.id },
+      data: { read: true },
     })
     return NextResponse.json({ message: "All notifications marked as read" })
   }
 
-  const notification = db.notifications.find(
-    (n) => n.id === notificationId && n.userId === user.id
-  )
+  // updateMany with a userId match (not findUnique + update) so a user
+  // can never mark someone else's notification as read by guessing an id.
+  const result = await prisma.notification.updateMany({
+    where: { id: notificationId, userId: user.id },
+    data: { read: true },
+  })
 
-  if (!notification) {
+  if (result.count === 0) {
     return NextResponse.json({ error: "Notification not found" }, { status: 404 })
   }
 
-  notification.read = true
   return NextResponse.json({ message: "Notification marked as read" })
 }

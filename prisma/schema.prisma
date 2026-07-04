@@ -1,0 +1,171 @@
+// Prisma schema for MediFind — Blood Bank Management System
+//
+// Design notes ("decentralized" aspects):
+// - Hospitals own their inventory: BloodStock rows belong to a Hospital and
+//   are only ever written to by that hospital's own requests, or atomically
+//   decremented when THAT hospital fulfills a request. Admin never has a
+//   direct "edit stock" action — only approve/reject/moderate.
+// - AuditLog is hash-chained (each row stores a hash of its own content
+//   plus the previous row's hash). Anyone can recompute the chain and
+//   detect if a row was altered or deleted out from under the log,
+//   including by an admin. See lib/audit.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  donor
+  hospital
+  patient
+  admin
+}
+
+enum Urgency {
+  normal
+  urgent
+  emergency
+}
+
+enum RequestStatus {
+  open
+  fulfilled
+  cancelled
+}
+
+model User {
+  id        String   @id @default(cuid())
+  name      String
+  email     String   @unique
+  password  String
+  role      UserRole
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Donor-specific fields (null for non-donor roles)
+  bloodGroup   String?
+  latitude     Float?
+  longitude    Float?
+  available    Boolean?
+  allergies    String?
+  verified     Boolean?    @default(false)
+  healthReport String?
+
+  hospital      Hospital?
+  bloodRequests BloodRequest[] @relation("RequestedBy")
+  notifications Notification[]
+  loginAttempts LoginAttempt[]
+  auditLogs     AuditLog[]
+
+  @@index([role])
+  @@index([role, bloodGroup, available, verified])
+}
+
+model Hospital {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  address   String
+  latitude  Float
+  longitude Float
+  phone     String
+  approved  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  userId String @unique
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  stock             BloodStock[]
+  fulfilledRequests BloodRequest[] @relation("FulfilledBy")
+
+  @@index([approved])
+}
+
+// One row per (hospital, blood group). Updated with atomic conditional
+// writes (see lib/inventory.ts) so concurrent fulfillments can't oversell.
+model BloodStock {
+  id         String     @id @default(cuid())
+  hospitalId String
+  hospital   Hospital   @relation(fields: [hospitalId], references: [id], onDelete: Cascade)
+  bloodGroup String
+  units      Int        @default(0)
+  updatedAt  DateTime   @updatedAt
+
+  @@unique([hospitalId, bloodGroup])
+}
+
+model BloodRequest {
+  id           String        @id @default(cuid())
+  patientName  String
+  bloodGroup   String
+  urgency      Urgency       @default(normal)
+  latitude     Float
+  longitude    Float
+  contactPhone String
+  contactEmail String
+  message      String?
+  status       RequestStatus @default(open)
+  unitsNeeded  Int           @default(1)
+  unitsFilled  Int           @default(0)
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
+
+  requestedBy   String
+  requestedByUser User @relation("RequestedBy", fields: [requestedBy], references: [id], onDelete: Cascade)
+
+  fulfilledByHospitalId String?
+  fulfilledByHospital   Hospital? @relation("FulfilledBy", fields: [fulfilledByHospitalId], references: [id])
+
+  @@index([status, bloodGroup])
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  message   String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+}
+
+// Prevents brute-force login attempts. Persisted (not in-memory) so it
+// works correctly across multiple serverless instances.
+model LoginAttempt {
+  id          String   @id @default(cuid())
+  email       String
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  windowStart DateTime @default(now())
+  count       Int      @default(1)
+
+  @@unique([email])
+}
+
+// Hash-chained, append-only audit trail. hash = SHA256(prevHash + canonical
+// JSON of {action, targetType, targetId, actorId, metadata, timestamp}).
+// Tampering with or deleting a row breaks the chain for every row after
+// it, which lib/audit.ts's verify function will detect.
+model AuditLog {
+  id         String   @id @default(cuid())
+  timestamp  DateTime @default(now())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorRole  String
+  action     String
+  targetType String
+  targetId   String
+  metadata   Json?
+  prevHash   String
+  hash       String   @unique
+
+  @@index([timestamp])
+}

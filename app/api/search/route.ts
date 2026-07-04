@@ -5,55 +5,62 @@
  */
 
 import { NextResponse } from "next/server"
-import { db } from "@/lib/db"
+import { prisma } from "@/lib/prisma"
 import { calculateDistance } from "@/lib/auth"
+import { BLOOD_GROUPS } from "@/lib/constants"
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url)
   const bloodGroup = searchParams.get("bloodGroup")
+
+  // Track whether the caller actually supplied coordinates, rather than
+  // relying on truthiness - a latitude/longitude of 0 (e.g. on the
+  // equator or prime meridian) is a valid coordinate, not "missing".
+  const hasLocation = searchParams.has("latitude") && searchParams.has("longitude")
   const lat = parseFloat(searchParams.get("latitude") || "0")
   const lng = parseFloat(searchParams.get("longitude") || "0")
   const radius = parseFloat(searchParams.get("radius") || "50") // default 50km
+  const validLocation = hasLocation && !Number.isNaN(lat) && !Number.isNaN(lng)
 
-  // Find matching donors
-  let donors = db.users.filter(
-    (u) => u.role === "donor" && u.verified && u.available
-  )
+  const donors = await prisma.user.findMany({
+    where: {
+      role: "donor",
+      verified: true,
+      available: true,
+      ...(bloodGroup && { bloodGroup }),
+    },
+  })
 
-  if (bloodGroup) {
-    donors = donors.filter((d) => d.bloodGroup === bloodGroup)
-  }
-
-  // Calculate distances and filter by radius
   const donorResults = donors
     .map((d) => {
-      const distance = lat && lng && d.latitude && d.longitude
-        ? calculateDistance(lat, lng, d.latitude, d.longitude)
-        : 0
+      const donorHasLocation = typeof d.latitude === "number" && typeof d.longitude === "number"
+      const distance =
+        validLocation && donorHasLocation
+          ? calculateDistance(lat, lng, d.latitude as number, d.longitude as number)
+          : null
       const { password: _, ...safe } = d
-      return { ...safe, distance: Math.round(distance * 10) / 10 }
+      return { ...safe, distance: distance !== null ? Math.round(distance * 10) / 10 : null }
     })
-    .filter((d) => !lat || !lng || d.distance <= radius)
-    .sort((a, b) => a.distance - b.distance)
+    .filter((d) => !validLocation || d.distance === null || d.distance <= radius)
+    .sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity))
 
-  // Find hospitals with matching blood stock
-  let hospitals = db.hospitals.filter((h) => h.approved)
-
-  if (bloodGroup) {
-    hospitals = hospitals.filter(
-      (h) => (h.bloodStock[bloodGroup] || 0) > 0
-    )
-  }
+  const hospitals = await prisma.hospital.findMany({
+    where: {
+      approved: true,
+      ...(bloodGroup && { stock: { some: { bloodGroup, units: { gt: 0 } } } }),
+    },
+    include: { stock: true },
+  })
 
   const hospitalResults = hospitals
     .map((h) => {
-      const distance = lat && lng
-        ? calculateDistance(lat, lng, h.latitude, h.longitude)
-        : 0
-      return { ...h, distance: Math.round(distance * 10) / 10 }
+      const distance = validLocation ? calculateDistance(lat, lng, h.latitude, h.longitude) : null
+      const bloodStock: Record<string, number> = Object.fromEntries(BLOOD_GROUPS.map((g) => [g, 0]))
+      for (const row of h.stock) bloodStock[row.bloodGroup] = row.units
+      return { ...h, stock: undefined, bloodStock, distance: distance !== null ? Math.round(distance * 10) / 10 : null }
     })
-    .filter((h) => !lat || !lng || h.distance <= radius)
-    .sort((a, b) => a.distance - b.distance)
+    .filter((h) => !validLocation || h.distance === null || h.distance <= radius)
+    .sort((a, b) => (a.distance ?? Infinity) - (b.distance ?? Infinity))
 
   return NextResponse.json({
     donors: donorResults,
